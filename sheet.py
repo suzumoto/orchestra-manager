@@ -320,6 +320,22 @@ class GoogleSheetsManager:
             self._refresh_index()
             return set(self._member_to_row.keys())
 
+    def member_parts(self) -> Dict[int, set[str]]:
+        """シート登録メンバーごとに、いずれかのプログラムのパート列に書かれたパート名の集合を返す"""
+        with self._lock:
+            self._refresh_index()
+            heads = _default_headers(self.programs)
+            part_idxs = [heads.index(f"{p}_パート") for p in self.programs]
+            all_values = self.ws.get_values()
+            parts: Dict[int, set[str]] = {}
+            for member_id, row in self._member_to_row.items():
+                vals = all_values[row - 1] if row - 1 < len(all_values) else []
+                parts[member_id] = {
+                    vals[i].strip() for i in part_idxs
+                    if i < len(vals) and vals[i].strip()
+                }
+            return parts
+
     def is_event_hidden(self, message_id: int) -> bool:
         """
         message_id に対応するイベント列が「非表示」にされているかを返す。
@@ -1164,6 +1180,10 @@ class SheetAsyncBridge:
     async def registered_member_ids_async(self) -> set[int]:
         """GoogleSheetsManager.registered_member_ids を別スレッドで実行する"""
         return await asyncio.to_thread(self.gs.registered_member_ids)
+
+    async def member_parts_async(self) -> Dict[int, set[str]]:
+        """GoogleSheetsManager.member_parts を別スレッドで実行する"""
+        return await asyncio.to_thread(self.gs.member_parts)
 
     async def sort_members_by_part_async(
         self, part_order: List[List[str]]
