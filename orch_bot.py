@@ -941,6 +941,32 @@ def _reminder_target_role(msg: discord.Message) -> str | None:
     return None
 
 
+_PART_TARGET_PREFIXES = ("パート:", "パート：", "part:")
+
+
+def _norm_part(s: str) -> str:
+    return "".join(ch for ch in s.lower() if ch.isalnum())
+
+
+def _target_parts(target: str | None) -> set[str] | None:
+    """リマインド対象が『パート: A, B, ...』の形なら正規化したパート名の集合を、そうでなければ None を返す"""
+    if not target:
+        return None
+    for prefix in _PART_TARGET_PREFIXES:
+        if target.lower().startswith(prefix):
+            body = target[len(prefix):]
+            return {_norm_part(p) for p in re.split(r"[,、]", body) if _norm_part(p)}
+    return None
+
+
+def _target_label(target: str) -> str:
+    """リマインド文面に出す対象の表記（パート指定なら『Vn1st・Va』のように並べる）"""
+    for prefix in _PART_TARGET_PREFIXES:
+        if target.lower().startswith(prefix):
+            return "・".join(p.strip() for p in re.split(r"[,、]", target[len(prefix):]) if p.strip())
+    return target
+
+
 async def _compute_non_responders(
     msg: discord.Message, sheet_key: str, target_role: str | None = None
 ) -> list[discord.Member]:
@@ -948,6 +974,8 @@ async def _compute_non_responders(
     シート登録メンバーのうち、msg に出欠リアクションをしていない人を返す。
     target_role を指定すると、そのロールの保持者だけに絞る
     （ロールがサーバーに見つからなければ絞らずに全員を返す）。
+    target_role が『パート: Vn1st, Va, ...』の形なら、シートのパート列に
+    そのパートが書かれている人だけに絞る。
     """
     bridge = _bridge_for_sheet_key(sheet_key)
     registered = await bridge.registered_member_ids_async()
@@ -963,7 +991,14 @@ async def _compute_non_responders(
         if not m.bot:
             members.append(m)
 
-    if target_role:
+    target_parts = _target_parts(target_role)
+    if target_parts is not None:
+        parts_by_member = await bridge.member_parts_async()
+        members = [
+            m for m in members
+            if {_norm_part(p) for p in parts_by_member.get(m.id, set())} & target_parts
+        ]
+    elif target_role:
         role = discord.utils.get(msg.guild.roles, name=target_role)
         if role is None:
             print(f"[reminder] ロール『{target_role}』が見つからないため、対象を絞らずに送ります (msg={msg.id})")
@@ -1047,7 +1082,7 @@ async def _send_reminder_for_post(
     role_mention = role.mention if role else f"@{REMINDER_MENTION_ROLE}"
     mentions = " ".join(m.mention for m in non_responders)
     label = "前日" if days_before == 1 else f"{days_before}日前"
-    target_note = f"（対象: {target_role}の方）" if target_role else ""
+    target_note = f"（対象: {_target_label(target_role)}の方）" if target_role else ""
 
     content = (
         f"📢 **出欠リマインド（練習{label}）**\n"
