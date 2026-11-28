@@ -562,9 +562,8 @@ bot.setup_hook = _setup_hook
 # 出欠リアクションの「付けた順」スタックの永続化
 # ------------------------------------------------------------
 # {(message_id, member_id): [現在有効なステータスを追加順に並べたリスト]}
-# Bot 稼働中に観測した add/remove イベントのみを反映する。再起動を挟むと
-# 該当メッセージ・メンバーの順序情報は失われるため、その場合は
-# _reconcile_and_resolve() が固定優先順位ルールにフォールバックする。
+# Bot 稼働中に観測した add/remove イベントを反映し、ファイルに保存して再起動後も使う。
+# Bot の停止中に付け外しされた分は、実際のリアクションと突き合わせて補う（_reconcile_stack）。
 _REACTION_ORDER_FILE = Path("reaction_order.json")
 
 
@@ -1360,22 +1359,34 @@ def _resolve_stack_to_bases(stack: list[str]) -> list[str]:
     return [stack[-1]]
 
 
-def _fixed_priority_bases(active: set[str]) -> list[str]:
+# 付けた順が分からないリアクション同士を並べるときの順（後ろほど後から付けたとみなす）。
+# 末尾が出席 > 欠席 > 遅刻/早退 の順に有効になり、遅刻と早退だけなら両方が有効になる。
+_UNKNOWN_ORDER_STATUSES = ("早退", "遅刻", "欠席", "出席")
+
+
+def _reconcile_stack(stack: list[str], live_active: set[str]) -> list[str]:
     """
-    順序情報が信頼できない場合のフォールバック。
-    出席 > 欠席 > 遅刻/早退併記、の固定優先順位で解決する
-    （_collect_attendance_from_reactions と同じ考え方）。
+    記録している付けた順（stack）に、Discord 上で今付いているリアクション（live_active）を
+    反映した付けた順を返す。
+    - 記録にあって今も付いているもの: 記録の順のまま
+    - 記録にあるが今は外れているもの: 除く
+    - 記録に無いのに付いているもの（Bot の停止中に付けられた等）: 記録のものより後に
+      付けたとみなして末尾に置く。それら同士の順は分からないので _UNKNOWN_ORDER_STATUSES の順
     """
-    if "出席" in active:
-        return ["出席"]
-    if "欠席" in active:
-        return ["欠席"]
-    parts = []
-    if "遅刻" in active:
-        parts.append("遅刻")
-    if "早退" in active:
-        parts.append("早退")
-    return parts
+    kept = [s for s in stack if s in live_active]
+    added = [s for s in _UNKNOWN_ORDER_STATUSES if s in live_active and s not in kept]
+    return kept + added
+
+
+def _store_reaction_stack(key: tuple[int, int], stack: list[str]) -> bool:
+    """_REACTION_ORDER[key] を stack にする（空なら消す）。変わったら True"""
+    if stack == _REACTION_ORDER.get(key, []):
+        return False
+    if stack:
+        _REACTION_ORDER[key] = stack
+    else:
+        _REACTION_ORDER.pop(key, None)
+    return True
 
 
 async def _live_active_statuses_for_member(
@@ -1401,29 +1412,16 @@ async def _reconcile_and_resolve(
     msg: discord.Message, member_id: int
 ) -> list[str]:
     """
-    自前管理の追加順スタックと、Discord 上の実際のリアクション状況を突き合わせる。
-
-    一致していれば（＝Bot が稼働し続けていて順序を正しく追えている）
-    追加順ルールで解決する。ズレていれば（再起動でスタックが失われた等）
-    固定優先順位にフォールバックし、スタック自体も現状に合わせて修復する。
+    自前管理の追加順スタックと、Discord 上の実際のリアクション状況を突き合わせ
+    （_reconcile_stack）、最後に付けたリアクションで解決する。
+    ズレていれば（Bot の停止中にリアクションが付け外しされた等）スタックも現状に合わせて直す。
     """
     key = (msg.id, member_id)
-    stack = _REACTION_ORDER.get(key, [])
     live_active = await _live_active_statuses_for_member(msg, member_id)
-
-    if set(stack) == live_active:
-        resolved = _resolve_stack_to_bases(stack)
-    else:
-        resolved = _fixed_priority_bases(live_active)
-        if live_active:
-            _REACTION_ORDER[key] = [
-                s for s in ("出席", "欠席", "遅刻", "早退") if s in live_active
-            ]
-        else:
-            _REACTION_ORDER.pop(key, None)
+    stack = _reconcile_stack(_REACTION_ORDER.get(key, []), live_active)
+    if _store_reaction_stack(key, stack):
         await asyncio.to_thread(_save_reaction_order, _REACTION_ORDER)
-
-    return resolved
+    return _resolve_stack_to_bases(stack)
 
 
 async def _handle_status_reaction(
@@ -1458,8 +1456,10 @@ async def _handle_status_reaction(
 
     key = (message_id, member.id)
     stack = _REACTION_ORDER.setdefault(key, [])
-    if status not in stack:
-        stack.append(status)
+    # 今付けたリアクションが最新。記録に残っていた（外したのを取りこぼした等）なら末尾へ移す
+    if status in stack:
+        stack.remove(status)
+    stack.append(status)
     await asyncio.to_thread(_save_reaction_order, _REACTION_ORDER)
 
     resolved = await _reconcile_and_resolve(msg, member.id)
@@ -2071,10 +2071,12 @@ async def _collect_attendance_from_reactions(
     メッセージに付いた出欠リアクションを全走査し、
     {member_id: status_raw} を構築して返す。
     仕様:
-      - 出席があれば『出席』で確定（欠席/遅刻/早退は無視）
-      - 出席が無く欠席があれば『欠席』
-      - 上記が無ければ『遅刻』『早退』を同時併記可（時刻なし）
+      - 最後に付けたリアクションだけを有効にする（付けた順は _REACTION_ORDER の記録を
+        今のリアクションと突き合わせて使う。_reconcile_stack）
+      - ただし最後の 2 つが遅刻と早退（順不同）なら『遅刻 早退』の両方
+      - 時刻は付けない（シートに書くときに既存セルの時刻を残す）
       - 何も無ければ辞書に含めない（= 空セルのまま）
+    付けた順の記録も今のリアクションに合わせて直す。
     """
     guild = msg.guild
     if guild is None:
@@ -2098,20 +2100,19 @@ async def _collect_attendance_from_reactions(
             reacted[user.id].add(status)
 
     result: dict[int, str] = {}
+    changed = False
     for mid, statuses in reacted.items():
-        if "出席" in statuses:
-            result[mid] = "出席"
-            continue
-        if "欠席" in statuses:
-            result[mid] = "欠席"
-            continue
-        parts: list[str] = []
-        if "遅刻" in statuses:
-            parts.append("遅刻")
-        if "早退" in statuses:
-            parts.append("早退")
-        if parts:
-            result[mid] = " ".join(parts)
+        key = (msg.id, mid)
+        stack = _reconcile_stack(_REACTION_ORDER.get(key, []), statuses)
+        changed |= _store_reaction_stack(key, stack)
+        bases = _resolve_stack_to_bases(stack)
+        if bases:
+            result[mid] = " ".join(bases)
+    # リアクションを全部外した人の記録を消す
+    for key in [k for k in _REACTION_ORDER if k[0] == msg.id and k[1] not in reacted]:
+        changed |= _store_reaction_stack(key, [])
+    if changed:
+        await asyncio.to_thread(_save_reaction_order, _REACTION_ORDER)
 
     return result
 
