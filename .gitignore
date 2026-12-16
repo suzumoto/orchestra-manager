@@ -10,6 +10,7 @@ credentials.json
 .seat_layout_cache
 .venv
 reaction_order.json
+joint_sync_state.json
 
 PLAN.md
 # 楽団のロゴは本番環境にだけ置く

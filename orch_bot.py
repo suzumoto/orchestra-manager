@@ -13,6 +13,7 @@ import asyncio
 import io
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable
 import json
 from pathlib import Path
@@ -237,6 +238,16 @@ _PART_SECTIONS_BY_SHEET: dict[str, dict[str, int] | None] = {
 # シートを手で直したとき（行の削除・パートの書き換えなど）に区切り線を追従させる確認間隔（時間）。
 # 並べ替え・メンバー追加・再起動のときはこの間隔とは関係なくすぐ引き直す
 SEPARATOR_CHECK_HOURS = float(_member_cfg.get("separator_check_hours", "6"))
+
+# 独立シート方式で、両方のシートにいる人の出欠を合同練習の日だけ 2 枚のシートでそろえる
+JOINT_SYNC_ENABLED = (
+    not SHEET_2_MIRRORS_SHEET_1 and config.getboolean("JOINT", "enabled", fallback=False)
+)
+# 両方のシートに同じ日付の列があり、どちらかの投稿の本文にこの文字列がある日を合同練習とみなす
+# （空欄なら同じ日付の列はすべて）
+JOINT_KEYWORD = config.get("JOINT", "keyword", fallback="").strip()
+# シートを手で書き換えたときに、もう片方のシートへ反映するまでの確認間隔（分）
+JOINT_CHECK_MINUTES = float(config.get("JOINT", "check_minutes", fallback="5"))
 
 # 全奏 / 分奏 それぞれのマネージャとブリッジ
 gs_manager_ensou = GoogleSheetsManager(
@@ -536,6 +547,7 @@ class TimeInputModal(discord.ui.Modal):
                 "❌ シート未登録のため登録できませんでした。", ephemeral=True
             )
             return
+        await _sync_joint_after_write(self.server_message_id, self.member_id, self.sheet_key)
 
         await interaction.followup.send(
             f"✅ {time_str} で登録しました", ephemeral=True
@@ -1054,8 +1066,8 @@ async def _sync_message_if_recent(
             await bridge.add_event_column_async(
                 header_str, msg.id, _get_event_date_iso(msg)
             )
-            values_by_member = await _collect_attendance_from_reactions(msg)
-            await bridge.bulk_update_status_column_async(msg.id, values_by_member)
+            values_by_member, keep_ids = await _collect_for_bulk_update(msg)
+            await bridge.bulk_update_status_column_async(msg.id, values_by_member, keep_ids)
 
             # API制限(429 Quota exceeded)回避のため、1件処理するごとに10秒待機
             print("        ...Waiting 10s for API limits...")
@@ -1094,6 +1106,10 @@ async def _sync_latest_rsvp_in_guild(guild: discord.Guild) -> int:
     JST = timezone(timedelta(hours=9))
     today = datetime.now(JST).date()
 
+    # 停止中にシートが手で直されていたら先に反映し、合同練習の列と両方のシートにいる人を調べておく
+    # （リアクションの無い人のセルを消さずに残すかどうかの判断に使う）
+    await _sync_joint_attendance_safely()
+
     for ch_name in RSVP_CHANNELS:
         channel = discord.utils.get(guild.text_channels, name=ch_name)
         if not channel:
@@ -1108,7 +1124,260 @@ async def _sync_latest_rsvp_in_guild(guild: discord.Guild) -> int:
             if result == _SYNC_SYNCED:
                 synced_count += 1
 
+    # リアクションから書き直した値を、合同練習の日はもう片方のシートへ反映する
+    await _sync_joint_attendance_safely()
     return synced_count
+
+# ============================================================
+# 合同練習の日の出欠をシート間でそろえる（独立シート方式）
+# ============================================================
+# 両方のシートにいる人（オケと合唱の両方に出る人など）は、合同練習の日には
+# どちらのシートの回答も同じになるようにする。Discord の回答（リアクション・時刻入力）でも、
+# シートへの手入力でも、片方が変わったらもう片方へ写す。
+# 前回そろえた値を覚えておき、それと比べて変わった側を新しい回答とみなす。
+_JOINT_STATE_FILE = Path("joint_sync_state.json")
+_JOINT_LOCK = asyncio.Lock()
+# 投稿が合同練習かどうか {メッセージ ID: (合同練習か, 調べた時刻)}。投稿の書き換えに追従するよう 1 時間で調べ直す
+_JOINT_POST_CACHE: dict[int, tuple[bool, float]] = {}
+_JOINT_POST_CACHE_SECONDS = 3600
+
+
+class _JointInfo:
+    """直近の同期で分かった、合同練習の列と両方のシートにいる人"""
+
+    def __init__(self) -> None:
+        # 合同練習の列のメッセージ ID（両方のシートの分）
+        self.msg_ids: set[int] = set()
+        # 両方のシートにいる人の Discord ID
+        self.member_ids: set[int] = set()
+        # {合同練習の列のメッセージ ID: その列のセルに回答が入っている、両方のシートにいる人}
+        self.answered: dict[int, set[int]] = {}
+
+
+_JOINT_INFO: _JointInfo | None = None
+
+
+def _load_joint_state() -> dict[str, str]:
+    """前回そろえた値 {'日付のシリアル値:Discord ID': セルの値}。無い・壊れていれば空"""
+    try:
+        data = json.loads(_JOINT_STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[joint] {_JOINT_STATE_FILE} を読めないため、前回の値なしで同期します: {exc}")
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _save_joint_state(state: dict[str, str]) -> None:
+    _JOINT_STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _sheet_key_of_bridge(bridge: SheetAsyncBridge) -> str:
+    return SHEET_KEY_ENSOU if bridge is sheet_bridge_ensou else SHEET_KEY_BUNSOU
+
+
+async def _post_has_joint_keyword(msg_id: int, sheet_key: str) -> bool | None:
+    """投稿の本文に JOINT_KEYWORD があるか。通信エラーで分からなければ None"""
+    hit = _JOINT_POST_CACHE.get(msg_id)
+    if hit and time.monotonic() - hit[1] < _JOINT_POST_CACHE_SECONDS:
+        return hit[0]
+    names = RSVP_CHANNELS_ENSOU if sheet_key == SHEET_KEY_ENSOU else RSVP_CHANNELS_BUNSOU
+    found = False
+    for g in bot.guilds:
+        for name in names:
+            ch = discord.utils.get(g.text_channels, name=name)
+            if ch is None:
+                continue
+            try:
+                m = await ch.fetch_message(msg_id)
+            except discord.NotFound:
+                continue
+            except discord.HTTPException:
+                return hit[0] if hit else None
+            found = JOINT_KEYWORD in (m.content or "")
+            _JOINT_POST_CACHE[msg_id] = (found, time.monotonic())
+            return found
+    _JOINT_POST_CACHE[msg_id] = (found, time.monotonic())
+    return found
+
+
+async def _joint_column_pairs(
+    dates_1: dict[int, int], dates_2: dict[int, int]
+) -> list[tuple[int, int, int]]:
+    """合同練習の (日付のシリアル値, シート 1 の列のメッセージ ID, シート 2 の列のメッセージ ID) の一覧"""
+    by_date_1: dict[int, list[int]] = {}
+    by_date_2: dict[int, list[int]] = {}
+    for msg_id, serial in dates_1.items():
+        by_date_1.setdefault(serial, []).append(msg_id)
+    for msg_id, serial in dates_2.items():
+        by_date_2.setdefault(serial, []).append(msg_id)
+
+    pairs: list[tuple[int, int, int]] = []
+    for serial, ids_1 in sorted(by_date_1.items()):
+        ids_2 = by_date_2.get(serial)
+        if not ids_2:
+            continue
+        if len(ids_1) != 1 or len(ids_2) != 1:
+            # 同じ日に練習が複数ある（午前と午後で別の投稿など）と、どれとどれが同じ練習か決められない
+            continue
+        msg_1, msg_2 = ids_1[0], ids_2[0]
+        if JOINT_KEYWORD:
+            if not (
+                await _post_has_joint_keyword(msg_1, SHEET_KEY_ENSOU)
+                or await _post_has_joint_keyword(msg_2, SHEET_KEY_BUNSOU)
+            ):
+                continue
+        pairs.append((serial, msg_1, msg_2))
+    return pairs
+
+
+def _joint_winner(a: str, b: str, last: str | None, prefer: str | None) -> str | None:
+    """
+    シート 1 の値 a とシート 2 の値 b のどちらに合わせるか（SHEET_KEY_ENSOU / SHEET_KEY_BUNSOU）。
+    同じなら None。last は前回そろえた値（無ければ None）、prefer は直前に Bot が書き込んだシート。
+    - 片方だけが前回から変わっていれば、変わった側
+    - 前回の値が無ければ、空欄でない側
+    - 両方とも別々に変わっていれば、prefer → 空欄でない側 → シート 1 の順で優先する
+    """
+    if a == b:
+        return None
+    if last is None:
+        if not b:
+            return SHEET_KEY_ENSOU
+        if not a:
+            return SHEET_KEY_BUNSOU
+    elif b == last:
+        return SHEET_KEY_ENSOU
+    elif a == last:
+        return SHEET_KEY_BUNSOU
+    if prefer is not None:
+        return prefer
+    if not b:
+        return SHEET_KEY_ENSOU
+    if not a:
+        return SHEET_KEY_BUNSOU
+    return SHEET_KEY_ENSOU
+
+
+async def _sync_joint_attendance(prefer: str | None = None) -> _JointInfo | None:
+    """
+    合同練習の日について、両方のシートにいる人の出欠セルを 2 枚のシートでそろえる。
+    prefer は直前に Bot が書き込んだシート（両方が別々に変わっていたときに優先する）。
+    合同練習の列と両方のシートにいる人を _JOINT_INFO に控えて返す。
+    """
+    global _JOINT_INFO
+    if not JOINT_SYNC_ENABLED:
+        return None
+
+    async with _JOINT_LOCK:
+        dates_1, cells_1 = await sheet_bridge_ensou.event_cells_async()
+        dates_2, cells_2 = await sheet_bridge_bunsou.event_cells_async()
+        members_1 = set(next(iter(cells_1.values()), {}))
+        members_2 = set(next(iter(cells_2.values()), {}))
+
+        info = _JointInfo()
+        info.member_ids = members_1 & members_2
+        pairs = await _joint_column_pairs(dates_1, dates_2)
+
+        last_state = _load_joint_state()
+        new_state: dict[str, str] = {}
+        # {(書き込むシート, メッセージ ID): {Discord ID: (今の値, 新しい値)}}
+        writes: dict[tuple[str, int], dict[int, tuple[str, str]]] = {}
+        state_key_of: dict[tuple[int, int], str] = {}
+        for serial, msg_1, msg_2 in pairs:
+            info.msg_ids |= {msg_1, msg_2}
+            for mid in info.member_ids:
+                key = f"{serial}:{mid}"
+                a = cells_1[msg_1].get(mid, "")
+                b = cells_2[msg_2].get(mid, "")
+                winner = _joint_winner(a, b, last_state.get(key), prefer)
+                if winner is None:
+                    new_state[key] = a
+                    continue
+                if key in last_state:
+                    new_state[key] = last_state[key]  # 書き込めなかったときは次回やり直す
+                if winner == SHEET_KEY_ENSOU:
+                    writes.setdefault((SHEET_KEY_BUNSOU, msg_2), {})[mid] = (b, a)
+                    state_key_of[(msg_2, mid)] = key
+                else:
+                    writes.setdefault((SHEET_KEY_ENSOU, msg_1), {})[mid] = (a, b)
+                    state_key_of[(msg_1, mid)] = key
+
+        cells = {**cells_1, **cells_2}
+        for (sheet_key, msg_id), changes in writes.items():
+            bridge = _bridge_for_sheet_key(sheet_key)
+            written = await bridge.write_member_cells_async(msg_id, changes)
+            for mid in written:
+                new_val = changes[mid][1]
+                new_state[state_key_of[(msg_id, mid)]] = new_val
+                cells[msg_id][mid] = new_val
+            if written:
+                print(f"[joint] {bridge.gs.ws.title} の合同練習の列（msg={msg_id}）へ {len(written)} 件写しました")
+
+        await asyncio.to_thread(_save_joint_state, new_state)
+        info.answered = {
+            msg_id: {mid for mid in info.member_ids if cells[msg_id].get(mid)}
+            for msg_id in info.msg_ids
+        }
+        _JOINT_INFO = info
+        return info
+
+
+async def _sync_joint_attendance_safely(prefer: str | None = None) -> _JointInfo | None:
+    """_sync_joint_attendance を実行する。失敗してもログに残して None を返す（元の処理は止めない）"""
+    if not JOINT_SYNC_ENABLED:
+        return None
+    try:
+        return await _sync_joint_attendance(prefer)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[joint] 合同練習の出欠の同期に失敗: {exc}")
+        return None
+
+
+async def _sync_joint_after_write(message_id: int, member_id: int | None, sheet_key: str) -> None:
+    """
+    Bot がシートに書き込んだあとに呼ぶ。合同練習の列（member_id があれば両方のシートにいる人の
+    セル）だったら、すぐにもう片方のシートへ反映する。
+    """
+    if not JOINT_SYNC_ENABLED:
+        return
+    info = _JOINT_INFO
+    if info is not None and (
+        message_id not in info.msg_ids
+        or (member_id is not None and member_id not in info.member_ids)
+    ):
+        return
+    await _sync_joint_attendance_safely(prefer=sheet_key)
+
+
+async def _collect_for_bulk_update(msg: discord.Message) -> tuple[dict[int, str], set[int]]:
+    """
+    列をまとめて書き直す前に、リアクションから回答を集める。
+    返り値は (回答 {Discord ID: 状態}, リアクションが無くてもセルを残す人)。
+
+    合同練習の列では、両方のシートにいる人はもう片方のシートの回答や手入力の値を持っている
+    ことがあるので、リアクションが無くてもセルを消さない。ただし、この投稿に付けていた
+    リアクションを外していた（付けた順の記録が残っている）人は、回答を取り消したとみなして消す。
+    """
+    had_reacted = {mid for (msg_id, mid) in _REACTION_ORDER if msg_id == msg.id}
+    values = await _collect_attendance_from_reactions(msg)
+    if not JOINT_SYNC_ENABLED:
+        return values, set()
+    info = _JOINT_INFO or await _sync_joint_attendance_safely()
+    if info is None:
+        # 両方のシートにいる人を調べられなかった。消してはいけない値を消さないよう、
+        # リアクションを外した人以外は誰のセルも消さない
+        registered = await _bridge_for_sheet_key(
+            _sheet_key_for_message(msg) or SHEET_KEY_ENSOU
+        ).registered_member_ids_async()
+        return values, registered - set(values) - had_reacted
+    if msg.id not in info.msg_ids:
+        return values, set()
+    return values, info.member_ids - set(values) - had_reacted
+
 
 async def _startup_sync() -> None:
     """
@@ -1158,6 +1427,8 @@ async def on_ready() -> None:  # type: ignore[override]
         daily_output_loop.start()
     if not separator_loop.is_running() and any(_PART_SECTIONS_BY_SHEET.values()):
         separator_loop.start()
+    if JOINT_SYNC_ENABLED and not joint_sync_loop.is_running():
+        joint_sync_loop.start()
 
     # 通信障害や再起動で予定時刻の実行を取りこぼしていたら、再試行の期限内なら取り戻す
     for name, job, scheduled in _SCHEDULED_JOBS:
@@ -1197,6 +1468,8 @@ async def _handle_rsvp_post(message: discord.Message) -> None:
     )
     # 回答が無ければ出席扱いのメンバー（指揮者など）は「出席」で埋めておく
     await bridge.fill_default_attend_async(message.id)
+    # 合同練習の 2 本目の投稿なら、ここで 2 枚のシートの列の組ができる
+    await _sync_joint_attendance_safely()
 
 
 # ============================================================
@@ -1246,6 +1519,10 @@ async def _compute_non_responders(
     registered = await bridge.registered_member_ids_async()
     # 回答が無ければ出席扱いのメンバー（指揮者など）には催促しない
     registered -= await bridge.default_attend_member_ids_async()
+    # 合同練習の日に、もう片方のシートの回答（や手入力）がこのシートにも入っている人
+    info = await _sync_joint_attendance_safely()
+    if info is not None:
+        registered -= info.answered.get(msg.id, set())
     reacted = set(await _collect_attendance_from_reactions(msg))
     members: list[discord.Member] = []
     for uid in registered - reacted:
@@ -1541,6 +1818,21 @@ async def _before_separator_loop() -> None:
     await asyncio.sleep(random.uniform(0.5, 1.0) * SEPARATOR_CHECK_HOURS * 3600)
 
 
+@tasks.loop(minutes=JOINT_CHECK_MINUTES)
+async def joint_sync_loop() -> None:
+    """シートが手で書き換えられたときに、合同練習の日の出欠をもう片方のシートへ反映する"""
+    if _minutes_until_not_busy(datetime.now(JST)) > 0:
+        return  # リマインド・出欠表の出力の前後は API を譲る
+    await _sync_joint_attendance_safely()
+
+
+@joint_sync_loop.before_loop
+async def _before_joint_sync_loop() -> None:
+    await bot.wait_until_ready()
+    # 起動直後は起動時同期のほうで行う
+    await asyncio.sleep(JOINT_CHECK_MINUTES * 60)
+
+
 async def _handle_dm_message(message: discord.Message) -> None:
     """
     DM チャンネルで届いたメッセージを処理する。
@@ -1772,6 +2064,7 @@ async def _handle_status_reaction(
             exc=exc,
         )
         return
+    await _sync_joint_after_write(message_id, member.id, sheet_key)
 
     if status not in {"遅刻", "早退"}:
         return
@@ -1832,6 +2125,8 @@ async def _handle_status_reaction_remove(
             message_id=message_id,
             exc=exc,
         )
+        return
+    await _sync_joint_after_write(message_id, member.id, _sheet_key_of_bridge(bridge))
 
 
 async def _handle_checkmark_reaction(
@@ -1868,8 +2163,9 @@ async def _handle_checkmark_reaction(
         header_str, message_id, _get_event_date_iso(msg)
     )
 
-    values_by_member = await _collect_attendance_from_reactions(msg)
-    await bridge.bulk_update_status_column_async(message_id, values_by_member)
+    values_by_member, keep_ids = await _collect_for_bulk_update(msg)
+    await bridge.bulk_update_status_column_async(message_id, values_by_member, keep_ids)
+    await _sync_joint_after_write(message_id, None, _sheet_key_of_bridge(bridge))
 
     await msg.remove_reaction(pushed_emoji, member)
 

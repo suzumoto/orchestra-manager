@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from datetime import date
-from typing import Callable, Dict, Hashable, Tuple, List
+from typing import AbstractSet, Callable, Dict, Hashable, Tuple, List
 import re
 
 import gspread
@@ -843,6 +843,7 @@ class GoogleSheetsManager:
         self,
         message_id: int,
         values_by_member: Dict[int, str],
+        keep_member_ids: AbstractSet[int] = frozenset(),
     ) -> None:
         """
         出欠列（message_id に対応する列）に対し、Discord ID → ステータスの
@@ -854,6 +855,9 @@ class GoogleSheetsManager:
             対象の練習日を特定する Discord メッセージ ID
         values_by_member : dict[int, str]
             {Discord ID: 新ステータス文字列('出席'/'欠席'/'遅刻'/'早退'/'遅刻 早退')}
+        keep_member_ids : set[int]
+            values_by_member に無くても、今のセルの値を消さずに残すメンバー
+            （もう片方のシートから同期した値や手入力の値を持つ人など）
 
         出力
         ----
@@ -893,11 +897,13 @@ class GoogleSheetsManager:
                 part_values = []
 
             write_values = self._build_status_column_values(
-                last_row, values_by_member, current_col_values
+                last_row, values_by_member, current_col_values, keep_member_ids
             )
-            # リアクションの無い出席扱いのメンバーは「出席」
+            # リアクションの無い出席扱いのメンバーは「出席」（残すことになった値があればそちら）
             for member_id, row in self._member_to_row.items():
                 if member_id in values_by_member or not (0 <= row - _DATA_START_ROW < len(write_values)):
+                    continue
+                if write_values[row - _DATA_START_ROW][0].strip():
                     continue
                 if row - 1 < len(part_values) and self._is_default_attend(part_values[row - 1]):
                     write_values[row - _DATA_START_ROW][0] = "出席"
@@ -905,11 +911,88 @@ class GoogleSheetsManager:
             rng = f"{col_a1}{_DATA_START_ROW}:{col_a1}{last_row}"
             self.ws.update(values=write_values, range_name=rng)
 
+    # ----------------------------------------------------------
+    # シート間の出欠の同期用（独立シート方式の合同練習）
+    # ----------------------------------------------------------
+    def event_cells(
+        self, member_ids: AbstractSet[int] | None = None
+    ) -> Tuple[Dict[int, int], Dict[int, Dict[int, str]]]:
+        """
+        練習日の列ごとの日付と、member_ids の人（None なら Discord ID のある全員）の出欠セルを読む。
+
+        出力
+        ----
+        dates : {メッセージ ID: 日付のシリアル値}（ヘッダが日付の値になっている列だけ）
+        cells : {メッセージ ID: {Discord ID: セルの値（前後の空白は除く）}}
+        """
+        with self._lock:
+            # 読み取りは 2 回だけ（行・列の対応も読んだ値から作る）
+            head = self.ws.get(
+                f"{_HEADER_DATE_ROW}:{_HEADER_DATE_ROW}",
+                value_render_option="UNFORMATTED_VALUE",
+            )
+            row1 = head[0] if head else []
+            values = self.ws.get_all_values()
+            msgid_to_col, member_to_row = self._index_from_values(values)
+
+            def cell(row: int, col: int) -> str:
+                if row - 1 < len(values) and col - 1 < len(values[row - 1]):
+                    return str(values[row - 1][col - 1]).strip()
+                return ""
+
+            dates: Dict[int, int] = {}
+            cells: Dict[int, Dict[int, str]] = {}
+            for msg_id, col in msgid_to_col.items():
+                head_val = row1[col - 1] if col - 1 < len(row1) else None
+                if isinstance(head_val, (int, float)) and not isinstance(head_val, bool):
+                    dates[msg_id] = int(head_val)
+                cells[msg_id] = {
+                    mid: cell(row, col)
+                    for mid, row in member_to_row.items()
+                    if member_ids is None or mid in member_ids
+                }
+            return dates, cells
+
+    def write_member_cells(
+        self, message_id: int, changes: Dict[int, Tuple[str, str]]
+    ) -> set[int]:
+        """
+        message_id の列の、メンバーごとのセルを書き換える。
+        changes は {Discord ID: (読んだときの値, 新しい値)}。読んだあとで別の書き込みが
+        入っていた（今の値が読んだときの値と違う）セルは書き換えない。
+        書き換えた人の Discord ID を返す。
+        """
+        with self._lock:
+            # 行・列の対応と今の値を 1 回の読み取りでそろえる
+            values = self.ws.get_all_values()
+            msgid_to_col, member_to_row = self._index_from_values(values)
+            col = msgid_to_col.get(message_id)
+            if col is None:
+                return set()
+            a1 = self._col_to_a1(col)
+            cells = []
+            written: set[int] = set()
+            for mid, (expected, new_val) in changes.items():
+                row = member_to_row.get(mid)
+                if row is None:
+                    continue
+                now = ""
+                if row - 1 < len(values) and col - 1 < len(values[row - 1]):
+                    now = str(values[row - 1][col - 1]).strip()
+                if now != expected:
+                    continue
+                cells.append({"range": f"{a1}{row}", "values": [[new_val]]})
+                written.add(mid)
+            if cells:
+                self.ws.batch_update(cells)
+            return written
+
     def _build_status_column_values(
         self,
         last_row: int,
         values_by_member: Dict[int, str],
         current_col_values: List[str],
+        keep_member_ids: AbstractSet[int] = frozenset(),
     ) -> List[List[str]]:
         """
         bulk_update_status_column 用：書き込む列データ（2 次元配列）を組み立てる。
@@ -928,11 +1011,14 @@ class GoogleSheetsManager:
         list[list[str]]
             _DATA_START_ROW 行目から last_row 行目までの、更新後のセル値
             （gspread の update() にそのまま渡せる形）。
-            Discord ID の無い行は今の値のまま、リアクションの無いメンバーは空欄
+            Discord ID の無い行と keep_member_ids の人は今の値のまま、
+            それ以外のリアクションの無いメンバーは空欄
         """
         # Discord ID の無い行（サーバー未参加の人を手入力した行など）は、
         # Bot がリアクションから出欠を知り得ないので、今の値をそのまま残す
-        member_rows = set(self._member_to_row.values())
+        member_rows = {
+            row for mid, row in self._member_to_row.items() if mid not in keep_member_ids
+        }
         write_values: List[List[str]] = []
         for row in range(_DATA_START_ROW, last_row + 1):
             keep = ""
@@ -1012,38 +1098,61 @@ class GoogleSheetsManager:
             i: header[i - 1] for i in range(1, len(header) + 1)
         }
 
+        id_col = header.index("Discord ID") + 1
+        self._msgid_to_col, self._member_to_row = self._parse_index(
+            msg_ids, self.ws.col_values(id_col)
+        )
+
+    def _index_from_values(
+        self, values: List[List[str]]
+    ) -> Tuple[Dict[int, int], Dict[int, int]]:
+        """get_all_values() の結果から ({メッセージ ID: 列番号}, {Discord ID: 行番号}) を作る"""
+        header = values[_HEADER_DATE_ROW - 1] if len(values) >= _HEADER_DATE_ROW else []
+        msg_ids = values[_MESSAGE_ID_ROW - 1] if len(values) >= _MESSAGE_ID_ROW else []
+        id_idx = header.index("Discord ID")
+        id_values = [r[id_idx] if id_idx < len(r) else "" for r in values]
+        return self._parse_index(msg_ids, id_values)
+
+    @staticmethod
+    def _parse_index(
+        msg_ids: List[str], id_col_values: List[str]
+    ) -> Tuple[Dict[int, int], Dict[int, int]]:
+        """
+        2 行目（メッセージ ID）と Discord ID の列（1 行目から）の値から
+        ({メッセージ ID: 列番号}, {Discord ID: 行番号}) を作る
+        """
         # ----- メッセージ ID → 列番号 ------------------------
-        self._msgid_to_col: dict[int, int] = {}
+        msgid_to_col: dict[int, int] = {}
         for col, raw in enumerate(msg_ids, start=1):
             val = str(raw).strip()
             if not val:
                 continue
             try:
-                self._msgid_to_col[int(val)] = col                 # 整数文字列
+                msgid_to_col[int(val)] = col                 # 整数文字列
             except ValueError:
                 try:
-                    self._msgid_to_col[int(float(val))] = col      # 1.23E+17 形式
+                    msgid_to_col[int(float(val))] = col      # 1.23E+17 形式
                 except ValueError:
                     # 変換できなければ無視（手入力ミス等）
                     continue
 
         # ----- Discord ID → 行番号 ---------------------------
-        id_col = header.index("Discord ID") + 1
-        self._member_to_row: dict[int, int] = {}
+        member_to_row: dict[int, int] = {}
         for row_idx, raw in enumerate(
-            self.ws.col_values(id_col)[_DATA_START_ROW - 1:],
+            id_col_values[_DATA_START_ROW - 1:],
             start=_DATA_START_ROW,
         ):
             val = str(raw).strip()
             if not val:
                 continue
             try:
-                self._member_to_row[int(val)] = row_idx            # 整数文字列
+                member_to_row[int(val)] = row_idx            # 整数文字列
             except ValueError:
                 try:
-                    self._member_to_row[int(float(val))] = row_idx  # 1.23E+17 形式
+                    member_to_row[int(float(val))] = row_idx  # 1.23E+17 形式
                 except ValueError:
                     continue
+        return msgid_to_col, member_to_row
 
     # ------------------------------------------------------------------
     # header / 初期行の自動作成
@@ -1259,13 +1368,27 @@ class SheetAsyncBridge:
         self,
         message_id: int,
         values_by_member: Dict[int, str],
+        keep_member_ids: AbstractSet[int] = frozenset(),
     ) -> None:
         """GoogleSheetsManager.bulk_update_status_column を別スレッドで実行する"""
         await asyncio.to_thread(
             self.gs.bulk_update_status_column,
             message_id,
             values_by_member,
+            keep_member_ids,
         )
+
+    async def event_cells_async(
+        self, member_ids: AbstractSet[int] | None = None
+    ) -> Tuple[Dict[int, int], Dict[int, Dict[int, str]]]:
+        """GoogleSheetsManager.event_cells を別スレッドで実行する"""
+        return await asyncio.to_thread(self.gs.event_cells, member_ids)
+
+    async def write_member_cells_async(
+        self, message_id: int, changes: Dict[int, Tuple[str, str]]
+    ) -> set[int]:
+        """GoogleSheetsManager.write_member_cells を別スレッドで実行する"""
+        return await asyncio.to_thread(self.gs.write_member_cells, message_id, changes)
 
     async def registered_member_ids_async(self) -> set[int]:
         """GoogleSheetsManager.registered_member_ids を別スレッドで実行する"""
